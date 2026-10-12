@@ -3,6 +3,7 @@ package storage
 import (
 	"fmt"
 	"log/slog"
+	"sync"
 
 	"protomorphine/muse/internal/log"
 	"protomorphine/muse/internal/mail"
@@ -13,6 +14,11 @@ import (
 
 type lettersRepo struct {
 	client *imapclient.Client
+
+	// mu serializes commands that depend on the selected mailbox. The selected
+	// mailbox is connection state and this client is shared, while go-fuse
+	// serves filesystem requests concurrently.
+	mu sync.Mutex
 }
 
 var _ = mail.LettersRepository((*lettersRepo)(nil))
@@ -23,6 +29,9 @@ func NewLettersRepo(client *imapclient.Client) mail.LettersRepository {
 
 func (ir *lettersRepo) List(mailbox string, skip, take uint32) ([]mail.LetterSummary, error) {
 	const op = "internal.storage.lettersRepo.List"
+
+	ir.mu.Lock()
+	defer ir.mu.Unlock()
 
 	selectData, err := ir.client.Select(mailbox, nil).Wait()
 	if err != nil {
@@ -60,6 +69,68 @@ func (ir *lettersRepo) List(mailbox string, skip, take uint32) ([]mail.LetterSum
 	}
 
 	return letters, nil
+}
+
+// Body fetches the whole message source of a single letter by its UID.
+//
+// The message is fetched with BODY.PEEK[], so reading a letter never sets the
+// \Seen flag on the server.
+func (ir *lettersRepo) Body(mailbox string, uid uint32) ([]byte, error) {
+	const op = "internal.storage.lettersRepo.Body"
+
+	ir.mu.Lock()
+	defer ir.mu.Unlock()
+
+	slog.Info(
+		"getting letter body from IMAP server",
+		log.Op(op),
+		slog.String("mailbox", mailbox),
+		slog.Uint64("uid", uint64(uid)),
+	)
+
+	if _, err := ir.client.Select(mailbox, nil).Wait(); err != nil {
+		return nil, fmt.Errorf("%s: error while selecting mailbox '%s': %v", op, mailbox, err)
+	}
+
+	section := &imap.FetchItemBodySection{Specifier: imap.PartSpecifierNone, Peek: true}
+
+	// Fetch needs a NumSet *value* — imapwire.NumSetKind panics on a pointer.
+	uidSet := imap.UIDSetNum(imap.UID(uid))
+
+	fetchOptions := &imap.FetchOptions{BodySection: []*imap.FetchItemBodySection{section}}
+
+	messages, err := ir.client.Fetch(uidSet, fetchOptions).Collect()
+	if err != nil {
+		return nil, fmt.Errorf("%s: error while fetching message body for UID %d: %v", op, uid, err)
+	}
+
+	if len(messages) == 0 {
+		return nil, fmt.Errorf("%s: message with UID %d is gone from mailbox '%s': %w", op, uid, mailbox, mail.ErrLetterNotFound)
+	}
+
+	body := messages[0].FindBodySection(section)
+	if body == nil {
+		// The message is there but the server reported no bytes for it, so the
+		// letter is an empty file rather than a missing one.
+		slog.Warn(
+			"IMAP server reported no body bytes for an existing message",
+			log.Op(op),
+			slog.String("mailbox", mailbox),
+			slog.Uint64("uid", uint64(uid)),
+		)
+
+		body = []byte{}
+	}
+
+	slog.Info(
+		"letter body received",
+		log.Op(op),
+		slog.String("mailbox", mailbox),
+		slog.Uint64("uid", uint64(uid)),
+		slog.Int("bytes", len(body)),
+	)
+
+	return body, nil
 }
 
 func toLetter(msg *imapclient.FetchMessageBuffer) mail.LetterSummary {

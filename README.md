@@ -4,8 +4,8 @@ Browse your IMAP mail over the filesystem.
 
 `muse` mounts a virtual FUSE filesystem where each IMAP mailbox becomes a
 directory and each message becomes a file. List your mailboxes, page through
-messages, and inspect their metadata with plain shell tools — `ls`, `stat`,
-`find` — no mail client required.
+messages, inspect their metadata, and read them with plain shell tools — `ls`,
+`stat`, `find`, `cat` — no mail client required.
 
 ## Status
 
@@ -14,10 +14,11 @@ messages, and inspect their metadata with plain shell tools — `ls`, `stat`,
 | List mailboxes (with total / unread counts) | ✅ |
 | List letters in a mailbox (paged) | ✅ |
 | Letter metadata (sender, subject, date, size) via file name / `stat` | ✅ |
-| **Read letter content (`cat letter.eml`)** | ❌ not supported yet |
+| Read letter content (`cat letter.eml`) | ✅ |
+| **Attachments as separate files** | ❌ not supported yet |
 | **Send mail (SMTP / outbox)** | ❌ not supported yet |
 
-Reading message bodies and sending mail are planned — see
+Attachments and sending mail are planned — see
 [Roadmap](#roadmap--planned-features). Everything below documents what works
 **today**.
 
@@ -131,18 +132,58 @@ reported size is the RFC 822 size of the message:
 stat "/mnt/mail/Inbox  📁 : 1234, ✉ : 5/[42] <alice@example.com>: Quarterly report.eml"
 ```
 
+### Reading a letter
+
+`cat` serves the raw message source: headers, body and any attachment bytes,
+exactly as the IMAP server reports it.
+
+```sh
+cat "/mnt/mail/Inbox  📁 : 1234, ✉ : 5/[42] <alice@example.com>: Quarterly report.eml"
+head -c 100 "/mnt/mail/.../letter.eml"   # partial reads and offsets work
+dd if="/mnt/mail/.../letter.eml" bs=1 skip=40 count=20 of=slice.bin
+less "/mnt/mail/.../letter.eml"          # one download, not one per screen
+```
+
+The file is the whole message, so an attachment arrives as a MIME part inside
+it, not as a separate file — see [Roadmap](#roadmap--planned-features).
+
+Some servers report a message size larger than the bytes they transfer for the
+same message (mail.ru does: `RFC822.SIZE` depends on which items the `FETCH`
+asks for). `stat` shows the reported size, while `cat` serves exactly the
+transferred bytes, so `tail -c N` — which seeks from the reported end — can
+print nothing for the last bytes of a letter. `cat`, `head -c`, and `dd`
+slices at any offset inside the transferred bytes are unaffected.
+
 ### What you *cannot* do yet
 
 ```sh
-cat "/mnt/mail/.../some letter.eml"   # ❌ fails — reading message bodies is not implemented
-echo "hi" > /mnt/mail/...             # ❌ the filesystem is read-only; sending is not implemented
+cat "/mnt/mail/.../letter.eml/attachment.pdf"  # ❌ attachment parts are not separate files yet
+echo "hi" > /mnt/mail/...                      # ❌ read-only: the open fails with EROFS, no mail is fetched
 ```
 
-Files expose metadata only (name, size, mtime); their contents are not
-served. See the roadmap below.
+Writing is refused before anything is downloaded: `open()` with `O_WRONLY` or
+`O_RDWR` returns `EROFS` without touching IMAP, and `O_TRUNC` has no effect.
 
 ## Behavior notes
 
+- Reading a letter never marks it as seen: the source is fetched with
+  `BODY.PEEK[]`, so unread counters stay put.
+- `stat` reports the size the server gave for the message. Where that size and
+  the transferred body disagree (mail.ru), the tail of the file reads as EOF —
+  see [Reading a letter](#reading-a-letter). Getting a size that always matches
+  the served bytes is a separate task.
+- Message bodies are **not** cached. Each `open()` performs one IMAP fetch and
+  keeps the bytes for the lifetime of that open file handle, so `less` does not
+  re-download per screen — but a second `cat` downloads again. Capping/LRU
+  caching of bodies is a separate task.
+- Concurrent opens each hold their own copy of a message. `grep -r` over a
+  mailbox therefore downloads every letter it touches and keeps each one in
+  memory until its read finishes; commands that touch a whole folder can pull
+  hundreds of megabytes at once.
+- `SELECT` and `FETCH` on the shared IMAP connection are serialized by a mutex,
+  because the selected mailbox is connection state while the kernel serves
+  filesystem requests in parallel. One connection means one mailbox command at
+  a time: a large download blocks other reads until it finishes.
 - Mailbox lists and letter pages are cached **in memory for the lifetime of
   the process** — new mail arriving on the server won't show up until you
   restart muse.
@@ -151,8 +192,14 @@ served. See the roadmap below.
 
 ## Roadmap / planned features
 
-- **Read letter content** — serve the full `.eml` body on `read()`, so
-  `cat`, `less`, `mutt -f` etc. work against mounted mailboxes.
+- **Attachments** — navigate MIME parts, so an attachment is its own file and a
+  letter can be shown as text. Until then `read()` returns the whole raw
+  message, attachment bytes included.
+- **Cache letter bodies** — keep fetched sources (capped or LRU) so repeated
+  opens of the same letter do not re-download it.
+- **Size that always matches the served bytes** — report a `stat` size equal to
+  what `read()` returns, so `tail -c` works even on servers whose
+  `RFC822.SIZE` exceeds the transferred body (mail.ru).
 - **Send mail over the filesystem** — the intended UX (not implemented):
 
   ```sh

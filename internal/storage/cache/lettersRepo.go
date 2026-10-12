@@ -54,3 +54,9 @@ func (mlr *memLettersRepo) List(mailbox string, skip, take uint32) ([]mail.Lette
 	mlr.m[key] = letters
 	return letters, nil
 }
+
+// Body delegates to the wrapped repository. Message sources are intentionally
+// not kept in memory: they are held only by the open file handle.
+func (mlr *memLettersRepo) Body(mailbox string, uid uint32) ([]byte, error) {
+	return mlr.inner.Body(mailbox, uid)
+}

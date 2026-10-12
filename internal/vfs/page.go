@@ -67,7 +67,7 @@ func (lp *lettersPage) Lookup(ctx context.Context, name string, out *fuse.EntryO
 		fileName := getFileName(letter)
 
 		if fileName == name {
-			node := &letterNode{letter: letter}
+			node := &letterNode{letter: letter, mailbox: lp.mailbox.Name(), ms: lp.ms}
 			stableAttr := fs.StableAttr{Mode: fuse.S_IFREG, Ino: uint64(letter.ID())}
 
 			return lp.NewInode(ctx, node, stableAttr), 0
@@ -83,7 +83,6 @@ func (lp *lettersPage) Getattr(ctx context.Context, f fs.FileHandle, out *fuse.A
 
 	return 0
 }
-
 
 func (lp *lettersPage) next() *lettersPage {
 	return &lettersPage{ms: lp.ms, skip: lp.skip + lp.take, take: lp.take, mailbox: lp.mailbox}

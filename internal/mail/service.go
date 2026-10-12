@@ -28,6 +28,23 @@ func (es *EmailService) List(mailbox string, skip, take uint32) ([]LetterSummary
 	return lettes, nil
 }
 
+// Body returns the raw message source of the letter identified by uid in
+// mailbox. Fetching the source doesn't mark the letter as seen.
+func (es *EmailService) Body(mailbox string, uid uint32) ([]byte, error) {
+	const op = "internal.mail.EmailService.Body"
+
+	if mailbox == "" {
+		return nil, fmt.Errorf("%s: error while getting letter body: mailbox parameter shouldn't be empty", op)
+	}
+
+	body, err := es.lettersRepo.Body(mailbox, uid)
+	if err != nil {
+		return nil, fmt.Errorf("%s: error while getting letter body: %w", op, err)
+	}
+
+	return body, nil
+}
+
 func (es *EmailService) Mailboxes() ([]MailboxEntry, error) {
 	const op = "internal.mail.EmailService.Mailboxes"
 
